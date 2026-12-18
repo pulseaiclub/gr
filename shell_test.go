@@ -146,6 +146,22 @@ func TestExplicitAbort(t *testing.T) {
 	}
 }
 
+func TestRunStreamsOutput(t *testing.T) {
+	shell := New()
+	defer shell.Close()
+	var chunks []string
+	result, err := shell.Run(context.Background(), RunOptions{
+		Command: `printf first; sleep 0.05; printf second`,
+		OnChunk: func(chunk string) { chunks = append(chunks, chunk) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(chunks, "") != result.Output || result.Output != "firstsecond" {
+		t.Fatalf("stream = %q, result = %q", chunks, result.Output)
+	}
+}
+
 func TestBinaryResultBoundaries(t *testing.T) {
 	shell := New()
 	defer shell.Close()

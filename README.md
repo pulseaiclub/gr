@@ -77,9 +77,10 @@ fmt.Println(result.WorkingDir)
 execute serially; `Abort` may be called concurrently; `Close` waits for active calls to
 finish before releasing resources.
 
-The current version collects the full output and returns it; there is no real-time
-streaming callback and no PTY. The build depends on upstream sources, so this is not yet
-a standalone Go module shipping a precompiled library.
+`RunOptions.OnChunk` streams merged stdout/stderr while a command runs. The returned
+`Result.Output` still contains the complete output, including chunks produced by very
+short commands before the reader starts. There is no PTY. The build depends on upstream
+sources, so this is not yet a standalone Go module shipping a precompiled library.
 
 ## Performance boundaries
 

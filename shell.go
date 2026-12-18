@@ -28,6 +28,9 @@ type RunOptions struct {
 	Cwd     string
 	Env     map[string]string
 	Timeout time.Duration
+	// OnChunk receives merged stdout/stderr while the command runs. It must
+	// not call Run on the same Shell.
+	OnChunk func(string)
 }
 
 // Result is the outcome of a command. Output contains merged stdout and stderr.
@@ -117,6 +120,12 @@ func (s *Shell) Run(ctx context.Context, options RunOptions) (Result, error) {
 		}()
 	}
 
+	var streamDone chan struct{}
+	var streamedLen int
+	if options.OnChunk != nil {
+		streamDone = make(chan struct{})
+		go s.streamOutput(options.OnChunk, streamDone, &streamedLen)
+	}
 	commandPtr, commandLen := bytesArg(options.Command)
 	var cwdPtr *C.char
 	var cwdLen C.size_t
@@ -143,6 +152,9 @@ func (s *Shell) Run(ctx context.Context, options RunOptions) (Result, error) {
 		close(abortDone)
 		<-watcherDone
 	}
+	if streamDone != nil {
+		<-streamDone
+	}
 	runtime.KeepAlive(options.Command)
 	runtime.KeepAlive(options.Cwd)
 	runtime.KeepAlive(envJSON)
@@ -162,6 +174,9 @@ func (s *Shell) Run(ctx context.Context, options RunOptions) (Result, error) {
 	result, err := decodeResult(data)
 	if err != nil {
 		return Result{}, err
+	}
+	if options.OnChunk != nil && streamedLen < len(result.Output) {
+		options.OnChunk(result.Output[streamedLen:])
 	}
 	if err := ctx.Err(); err != nil {
 		return result, err
@@ -196,6 +211,31 @@ func (s *Shell) Close() error {
 	s.handle = nil
 	s.closed = true
 	return nil
+}
+
+func (s *Shell) streamOutput(onChunk func(string), done chan<- struct{}, streamedLen *int) {
+	defer close(done)
+	for {
+		var out C.gr_buffer
+		if C.gr_shell_read(s.handle, &out) != 0 {
+			C.gr_buffer_free(out)
+			return
+		}
+		if out.ptr == nil {
+			return
+		}
+		length := uint64(out.len)
+		if length > uint64(^uint(0)>>1) {
+			C.gr_buffer_free(out)
+			return
+		}
+		if length > 0 {
+			chunk := string(unsafe.Slice((*byte)(unsafe.Pointer(out.ptr)), int(length)))
+			*streamedLen += len(chunk)
+			onChunk(chunk)
+		}
+		C.gr_buffer_free(out)
+	}
 }
 
 func decodeResult(data []byte) (Result, error) {

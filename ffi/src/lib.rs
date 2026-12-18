@@ -27,6 +27,15 @@ pub struct GrBuffer {
 struct GrShell {
     inner: Arc<Shell>,
     cancels: Mutex<CancelRegistry>,
+    output: Mutex<OutputState>,
+}
+
+#[derive(Default)]
+struct OutputState {
+    rx: Option<flume::Receiver<String>>,
+    tx: Option<flume::Sender<String>>,
+    log: String,
+    done: bool,
 }
 
 #[derive(Default)]
@@ -111,6 +120,7 @@ pub extern "C" fn gr_shell_new() -> *mut c_void {
         Box::into_raw(Box::new(GrShell {
             inner: Arc::new(Shell::new(None)),
             cancels: Mutex::new(CancelRegistry::default()),
+            output: Mutex::new(OutputState::default()),
         }))
         .cast()
     }))
@@ -227,8 +237,16 @@ pub unsafe extern "C" fn gr_shell_run(
                 String::new(),
             );
         }
+        *shell
+            .output
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = OutputState {
+            rx: Some(rx),
+            tx: Some(tx.clone()),
+            ..OutputState::default()
+        };
         let mut result = runtime()?
-            .block_on(inner.run(options, Some(tx), token))
+            .block_on(inner.run(options, Some(tx.clone()), token))
             .map_err(|err| err.to_string())?;
         if cancel_check.aborted() {
             // pi-shell marks User cancellation as an ordinary interrupted exit.
@@ -237,11 +255,70 @@ pub unsafe extern "C" fn gr_shell_run(
             result.exit_code = None;
             result.working_dir = None;
         }
-        let output = rx.drain().collect::<Vec<_>>().join("");
+        let output = {
+            let mut state = shell
+                .output
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.tx.take();
+            if let Some(rx) = state.rx.take() {
+                for chunk in rx.drain() {
+                    state.log.push_str(&chunk);
+                }
+            }
+            state.done = true;
+            std::mem::take(&mut state.log)
+        };
         encode_result(&result, output)
     }))
     .unwrap_or_else(|_| Err("Rust panicked while executing shell command".into()));
     write_result(out, result)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gr_shell_read(handle: *mut c_void, out: *mut GrBuffer) -> i32 {
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<GrBuffer, String> {
+        if handle.is_null() || out.is_null() {
+            return Err("nil shell or output".into());
+        }
+        // SAFETY: Go keeps the handle alive while Run holds its read lock.
+        let shell = unsafe { &*handle.cast::<GrShell>() };
+        let (rx, done) = {
+            let state = shell
+                .output
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (state.rx.clone(), state.done)
+        };
+        if done {
+            return Ok(into_buffer(Vec::new()));
+        }
+        let Some(rx) = rx else {
+            return Ok(into_buffer(Vec::new()));
+        };
+        let chunk = match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(chunk) => {
+                shell
+                    .output
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .log
+                    .push_str(&chunk);
+                chunk.into_bytes()
+            }
+            Err(flume::RecvTimeoutError::Timeout | flume::RecvTimeoutError::Disconnected) => {
+                Vec::new()
+            }
+        };
+        // SAFETY: Go supplies a unique output pointer for this call.
+        unsafe { out.write(into_buffer(chunk)) };
+        Ok(into_buffer(Vec::new()))
+    }));
+    match result {
+        Ok(Ok(_)) => 0,
+        Ok(Err(message)) => write_result(out, Err(message)),
+        Err(_) => write_result(out, Err("Rust panicked while reading shell output".into())),
+    }
 }
 
 struct CancelRegistration<'a> {
