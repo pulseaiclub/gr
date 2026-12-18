@@ -1,0 +1,25 @@
+[package]
+name = "gr-shell-ffi"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+flume = "0.12"
+pi-shell = { path = "oh-my-pi/crates/pi-shell" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+
+[patch.crates-io]
+brush-core = { path = "oh-my-pi/crates/vendor/brush-core" }
+cfg_aliases = { path = "oh-my-pi/crates/vendor/cfg_aliases" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
