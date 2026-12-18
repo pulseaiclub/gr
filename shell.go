@@ -1,39 +1,33 @@
-// Package gr embeds oh-my-pi's Rust shell in a Go process.
+// Package pure implements the native shell without cgo.
 package gr
-
-/*
-#include "shell.h"
-*/
-import "C"
 
 import (
 	"context"
-	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"runtime"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-	"unsafe"
+
+	"mvdan.cc/sh/v3/expand"
+	"mvdan.cc/sh/v3/interp"
+	"mvdan.cc/sh/v3/syntax"
 )
 
-// ErrClosed is returned when a closed Shell is used.
 var ErrClosed = errors.New("gr: shell is closed")
 
-// RunOptions configures one command. Env applies only to that command.
 type RunOptions struct {
 	Command string
 	Cwd     string
 	Env     map[string]string
 	Timeout time.Duration
-	// OnChunk receives merged stdout/stderr while the command runs. It must
-	// not call Run on the same Shell.
 	OnChunk func(string)
 }
 
-// Result is the outcome of a command. Output contains merged stdout and stderr.
 type Result struct {
 	Output     string
 	ExitCode   *int
@@ -42,28 +36,19 @@ type Result struct {
 	WorkingDir string
 }
 
-// Shell is a persistent Rust shell session. Run calls are safe for concurrent
-// use and are serialized. Close waits for active calls.
 type Shell struct {
-	runMu  sync.Mutex
-	mu     sync.RWMutex
-	handle unsafe.Pointer
-	nextID atomic.Uint64
-	closed bool
+	mu      sync.RWMutex
+	runMu   sync.Mutex
+	env     map[string]string
+	cancel  context.CancelFunc
+	aborted atomic.Bool
+	closed  bool
 }
 
-// New creates a persistent shell session.
 func New() *Shell {
-	shell := &Shell{handle: C.gr_shell_new()}
-	if shell.handle == nil {
-		panic("gr: failed to create Rust shell")
-	}
-	return shell
+	return &Shell{env: processEnv()}
 }
 
-// Run executes a complete command in Rust. It returns non-zero exit codes as a
-// successful call; the Result contains the code. Context cancellation aborts
-// the command and its descendants through pi-shell's cancellation machinery.
 func (s *Shell) Run(ctx context.Context, options RunOptions) (Result, error) {
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
@@ -71,201 +56,168 @@ func (s *Shell) Run(ctx context.Context, options RunOptions) (Result, error) {
 		return Result{}, err
 	}
 	if options.Timeout < 0 {
-		return Result{}, fmt.Errorf("gr: negative timeout")
+		return Result{}, errors.New("gr: negative timeout")
 	}
-
-	var envJSON []byte
-	var err error
-	if options.Env != nil {
-		envJSON, err = json.Marshal(options.Env)
-		if err != nil {
-			return Result{}, fmt.Errorf("gr: marshal environment: %w", err)
-		}
-	}
-
-	timeout := options.Timeout
-	if deadline, ok := ctx.Deadline(); ok {
-		until := time.Until(deadline)
-		if until <= 0 {
-			return Result{}, context.DeadlineExceeded
-		}
-		if timeout <= 0 || until < timeout {
-			timeout = until
-		}
-	}
-	timeoutMS := uint64(timeout / time.Millisecond)
-	if timeout > 0 && timeoutMS == 0 {
-		timeoutMS = 1
-	}
-
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
 	if s.closed {
+		s.mu.Unlock()
 		return Result{}, ErrClosed
 	}
+	sessionEnv := make(map[string]string, len(s.env))
+	for key, value := range s.env {
+		sessionEnv[key] = value
+	}
+	if options.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, options.Timeout)
+		defer cancel()
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	s.cancel = cancel
+	s.mu.Unlock()
+	defer func() {
+		cancel()
+		s.mu.Lock()
+		s.cancel = nil
+		s.mu.Unlock()
+	}()
 
-	runID := s.nextID.Add(1)
-	var abortDone chan struct{}
-	var watcherDone chan struct{}
-	if ctx.Done() != nil {
-		abortDone = make(chan struct{})
-		watcherDone = make(chan struct{})
-		go func() {
-			defer close(watcherDone)
-			select {
-			case <-ctx.Done():
-				C.gr_shell_cancel(s.handle, C.uint64_t(runID))
-			case <-abortDone:
-			}
-		}()
+	cwd := options.Cwd
+	if cwd == "" {
+		cwd, _ = os.Getwd()
 	}
-
-	var streamDone chan struct{}
-	var streamedLen int
-	if options.OnChunk != nil {
-		streamDone = make(chan struct{})
-		go s.streamOutput(options.OnChunk, streamDone, &streamedLen)
-	}
-	commandPtr, commandLen := bytesArg(options.Command)
-	var cwdPtr *C.char
-	var cwdLen C.size_t
-	if options.Cwd != "" {
-		cwdPtr, cwdLen = bytesArg(options.Cwd)
-	}
-	var envPtr *C.char
-	var envLen C.size_t
-	if envJSON != nil {
-		envPtr = (*C.char)(unsafe.Pointer(unsafe.SliceData(envJSON)))
-		envLen = C.size_t(len(envJSON))
-	}
-	var out C.gr_buffer
-	status := C.gr_shell_run(
-		s.handle,
-		C.uint64_t(runID),
-		commandPtr, commandLen,
-		cwdPtr, cwdLen,
-		envPtr, envLen,
-		C.uint64_t(timeoutMS),
-		&out,
-	)
-	if abortDone != nil {
-		close(abortDone)
-		<-watcherDone
-	}
-	if streamDone != nil {
-		<-streamDone
-	}
-	runtime.KeepAlive(options.Command)
-	runtime.KeepAlive(options.Cwd)
-	runtime.KeepAlive(envJSON)
-
-	defer C.gr_buffer_free(out)
-	length := uint64(out.len)
-	if length > uint64(^uint(0)>>1) {
-		return Result{}, fmt.Errorf("gr: shell result too large: %d bytes", length)
-	}
-	var data []byte
-	if length > 0 {
-		data = unsafe.Slice((*byte)(unsafe.Pointer(out.ptr)), int(length))
-	}
-	if status != 0 {
-		return Result{}, fmt.Errorf("gr: shell execution: %s", data)
-	}
-	result, err := decodeResult(data)
+	abs, err := filepath.Abs(cwd)
 	if err != nil {
 		return Result{}, err
 	}
-	if options.OnChunk != nil && streamedLen < len(result.Output) {
-		options.OnChunk(result.Output[streamedLen:])
+	env := make(map[string]string, len(sessionEnv)+len(options.Env))
+	for key, value := range sessionEnv {
+		env[key] = value
 	}
-	if err := ctx.Err(); err != nil {
-		return result, err
+	for key, value := range options.Env {
+		env[key] = value
 	}
-	if result.TimedOut {
-		return result, context.DeadlineExceeded
+	output := &streamWriter{onChunk: options.OnChunk}
+	parser := syntax.NewParser(syntax.KeepComments(false))
+	program, err := parser.Parse(strings.NewReader(options.Command), "")
+	if err != nil {
+		return Result{}, fmt.Errorf("gr: parse shell: %w", err)
+	}
+	runner, err := interp.New(
+		interp.Env(expandEnv(env)),
+		interp.Dir(abs),
+		interp.StdIO(nil, output, output),
+		interp.CallHandler(func(_ context.Context, args []string) ([]string, error) {
+			if args[0] == "printf" {
+				args = append([]string{"__gr_printf"}, args[1:]...)
+			}
+			return args, nil
+		}),
+		interp.ExecHandler(execBuiltin),
+	)
+	if err != nil {
+		return Result{}, fmt.Errorf("gr: create shell: %w", err)
+	}
+	runErr := runner.Run(ctx, program)
+	runner.WaitBackground()
+	code := 0
+	if runErr != nil {
+		var status interp.ExitStatus
+		if errors.As(runErr, &status) {
+			code = int(status)
+		} else if ctx.Err() == nil {
+			return Result{}, fmt.Errorf("gr: shell execution: %w", runErr)
+		}
+	}
+	result := Result{Output: output.String(), ExitCode: &code, WorkingDir: runner.Dir}
+	s.mu.Lock()
+	for key, value := range runner.Vars {
+		_, commandScoped := options.Env[key]
+		if value.Exported && value.Kind == expand.String && !commandScoped {
+			s.env[key] = value.Str
+		}
+	}
+	s.mu.Unlock()
+	if ctx.Err() != nil {
+		result.ExitCode = nil
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			result.TimedOut = true
+		} else {
+			result.Cancelled = true
+		}
+		if s.aborted.Load() {
+			return result, nil
+		}
+		return result, ctx.Err()
 	}
 	return result, nil
 }
 
-// Abort cancels commands currently running in this session.
 func (s *Shell) Abort() error {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.closed {
-		return ErrClosed
-	}
-	if C.gr_shell_cancel(s.handle, 0) != 0 {
-		return fmt.Errorf("gr: failed to abort shell")
+	cancel := s.cancel
+	s.mu.RUnlock()
+	if cancel != nil {
+		s.aborted.Store(true)
+		cancel()
 	}
 	return nil
 }
 
-// Close releases the Rust session. It is safe to call Close more than once.
 func (s *Shell) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return nil
 	}
-	C.gr_shell_free(s.handle)
-	s.handle = nil
+	if s.cancel != nil {
+		s.cancel()
+	}
 	s.closed = true
 	return nil
 }
 
-func (s *Shell) streamOutput(onChunk func(string), done chan<- struct{}, streamedLen *int) {
-	defer close(done)
-	for {
-		var out C.gr_buffer
-		if C.gr_shell_read(s.handle, &out) != 0 {
-			C.gr_buffer_free(out)
-			return
-		}
-		if out.ptr == nil {
-			return
-		}
-		length := uint64(out.len)
-		if length > uint64(^uint(0)>>1) {
-			C.gr_buffer_free(out)
-			return
-		}
-		if length > 0 {
-			chunk := string(unsafe.Slice((*byte)(unsafe.Pointer(out.ptr)), int(length)))
-			*streamedLen += len(chunk)
-			onChunk(chunk)
-		}
-		C.gr_buffer_free(out)
-	}
+type streamWriter struct {
+	mu      sync.Mutex
+	buf     strings.Builder
+	onChunk func(string)
 }
 
-func decodeResult(data []byte) (Result, error) {
-	const headerLen = 20
-	if len(data) < headerLen {
-		return Result{}, fmt.Errorf("gr: short shell result")
+func (w *streamWriter) Write(p []byte) (int, error) {
+	chunk := string(p)
+	w.mu.Lock()
+	w.buf.WriteString(chunk)
+	onChunk := w.onChunk
+	w.mu.Unlock()
+	if onChunk != nil {
+		onChunk(chunk)
 	}
-	cwdLen := uint64(binary.LittleEndian.Uint32(data[8:12]))
-	outputLen := uint64(binary.LittleEndian.Uint32(data[12:16]))
-	if cwdLen+outputLen != uint64(len(data)-headerLen) {
-		return Result{}, fmt.Errorf("gr: malformed shell result")
-	}
-	cwdEnd := int(cwdLen)
-	result := Result{
-		WorkingDir: string(data[headerLen : headerLen+cwdEnd]),
-		Output:     string(data[headerLen+cwdEnd:]),
-		Cancelled:  binary.LittleEndian.Uint32(data[4:8])&1 != 0,
-		TimedOut:   binary.LittleEndian.Uint32(data[4:8])&2 != 0,
-	}
-	if code := int32(binary.LittleEndian.Uint32(data[:4])); code != -2147483648 {
-		value := int(code)
-		result.ExitCode = &value
-	}
-	return result, nil
+	return len(p), nil
 }
 
-func bytesArg(value string) (*C.char, C.size_t) {
-	if value == "" {
-		var empty C.char
-		return &empty, 0
-	}
-	return (*C.char)(unsafe.Pointer(unsafe.StringData(value))), C.size_t(len(value))
+func (w *streamWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
 }
+
+func processEnv() map[string]string {
+	env := make(map[string]string)
+	for _, entry := range os.Environ() {
+		key, value, ok := strings.Cut(entry, "=")
+		if ok {
+			env[key] = value
+		}
+	}
+	return env
+}
+
+func expandEnv(env map[string]string) expand.Environ {
+	pairs := make([]string, 0, len(env))
+	for key, value := range env {
+		pairs = append(pairs, key+"="+value)
+	}
+	return expand.ListEnviron(pairs...)
+}
+
+var _ io.Writer = (*streamWriter)(nil)
