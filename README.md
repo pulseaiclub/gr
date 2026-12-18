@@ -2,6 +2,9 @@
 
 Embed [oh-my-pi](https://github.com/can1357/oh-my-pi)'s Rust native shell in a Go process.
 
+Licensed under the [MIT License](LICENSE). Vendored third-party sources retain their
+original license and notice files under `ffi/oh-my-pi/`.
+
 It is not an `os/exec` wrapper: shell parsing, the execution loop, and the builtins
 (`cat`, `grep`, `sed`, `jq`, `sort`, `find`, …) all run in Rust. Every command crosses
 the Go/Rust boundary once; external programs still spawn a process as usual.
