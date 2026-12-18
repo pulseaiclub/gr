@@ -3,8 +3,7 @@
 A persistent native shell for Go, implemented entirely in Go. No cgo, Rust toolchain,
 static libraries, or system Bash is required for the built-in command set.
 
-Licensed under the [MIT License](LICENSE). The original Rust implementation and its
-third-party notices are retained under `ffi/oh-my-pi/` for comparison.
+Licensed under the [MIT License](LICENSE).
 
 ## Install
 
@@ -57,8 +56,7 @@ make race
 CGO_ENABLED=0 go build ./...
 ```
 
-The previous Rust source tree remains under `ffi/` for reference. The historical cgo
-wrapper is under `.reference/rust/`; neither is needed to build or use this module.
+The module has no native source tree, generated archive, or cgo wrapper to maintain.
 
 ## Performance
 
