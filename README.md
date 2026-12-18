@@ -12,7 +12,8 @@ the Go/Rust boundary once; external programs still spawn a process as usual.
 ## Build
 
 Requirements: Go 1.25+, Cargo, a C compiler, and Rust `nightly-2026-08-12`.
-Supported build targets are macOS and Linux on amd64/arm64.
+Supported build targets are macOS and Linux on amd64/arm64. PCRE2 and Oniguruma
+are compiled into the Rust archive; they are not runtime system dependencies.
 
 ```sh
 make native
