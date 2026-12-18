@@ -1,33 +1,21 @@
-CARGO ?= cargo
 GO ?= go
-LIB := lib/libgr_shell_ffi.a
-# Build native dependencies into the archive instead of selecting shared
-# libraries through pkg-config on the build host.
-export PCRE2_SYS_STATIC := 1
-export RUSTONIG_STATIC_LIBONIG := 1
 
-.PHONY: all native test race stress clean FORCE
+.PHONY: all test race stress bench clean
 all: test
 
-native: $(LIB)
-
-$(LIB): FORCE
-	@mkdir -p lib
-	$(CARGO) build --manifest-path ffi/Cargo.toml --release
-	cp ffi/target/release/libgr_shell_ffi.a $(LIB)
-
-FORCE:
-
-test: native
+test:
 	$(GO) test ./...
+	CGO_ENABLED=0 $(GO) test ./...
 
-race: native
+race:
 	$(GO) test -race ./...
 
-stress: native
+stress:
 	$(GO) test -run 'TestCancelDuringInitialization|TestExitAndCancellation|TestExplicitAbort' -count=20 .
 	$(GO) test -run 'TestBuiltinPipeline|TestPersistentStateAndCommandEnv|TestClose' -count=20 .
 
+bench:
+	$(GO) test -run '^$' -bench . -benchmem -benchtime=1s -count=3 .
+
 clean:
-	$(CARGO) clean --manifest-path ffi/Cargo.toml
-	rm -rf lib
+	$(GO) clean
