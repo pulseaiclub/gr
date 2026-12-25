@@ -12,12 +12,21 @@ the Go/Rust boundary once; external programs still spawn a process as usual.
 ## Build
 
 Requirements: Go 1.25+, Cargo, a C compiler, and Rust `nightly-2026-08-12`.
-Supported build targets are macOS and Linux on amd64/arm64. PCRE2 and Oniguruma
-are compiled into the Rust archive; they are not runtime system dependencies.
+Supported build targets are macOS and Linux on amd64/arm64, and Windows on
+amd64. PCRE2 and Oniguruma are compiled into the Rust archive; they are not
+runtime system dependencies.
 
 ```sh
 make native
 go test ./...
+```
+
+On Windows, install MinGW-w64 (`x86_64-w64-mingw32-gcc`) and the GNU Rust
+target, then run `make native` from a shell that has the MinGW toolchain on
+`PATH`:
+
+```sh
+rustup target add x86_64-pc-windows-gnu
 ```
 
 The Rust sources are already copied into `ffi/oh-my-pi/`, so the build does not depend
@@ -50,7 +59,8 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-The workflow validates macOS/Linux on amd64/arm64, uploads their Rust static libraries,
+The workflow validates macOS/Linux on amd64/arm64 and Windows on amd64, uploads
+platform-specific Rust static libraries named `libgr_shell_ffi-<goos>-<goarch>.a`,
 and creates a GitHub Release. Go SDK versions are distributed through the same module tags.
 
 ```go

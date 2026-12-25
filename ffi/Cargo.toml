@@ -1,3 +1,9 @@
+[workspace]
+# Keep this crate its own workspace so Cargo does not inherit a workspace from
+# a parent directory when the SDK is checked out inside another project. The
+# vendored upstream crates stay in their own workspace.
+exclude = ["oh-my-pi"]
+
 [package]
 name = "gr-shell-ffi"
 version = "0.1.0"

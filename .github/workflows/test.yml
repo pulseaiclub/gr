@@ -10,7 +10,26 @@ permissions:
 
 jobs:
   test:
-    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            runner: ubuntu-latest
+          - goos: linux
+            goarch: arm64
+            runner: ubuntu-24.04-arm
+          - goos: darwin
+            goarch: amd64
+            runner: macos-13
+          - goos: darwin
+            goarch: arm64
+            runner: macos-14
+          - goos: windows
+            goarch: amd64
+            runner: windows-latest
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -20,6 +39,27 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly-2026-08-12
-      - run: make native
-      - run: go test ./...
-      - run: go vet ./...
+      - name: Add Windows GNU target
+        if: matrix.goos == 'windows'
+        run: rustup target add x86_64-pc-windows-gnu
+      - name: Set up MSYS2 toolchain
+        if: matrix.goos == 'windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc make
+          path-type: inherit
+      - name: Test on Windows
+        if: matrix.goos == 'windows'
+        shell: msys2 {0}
+        run: |
+          make native
+          go test ./...
+          go vet ./...
+      - name: Test
+        if: matrix.goos != 'windows'
+        run: |
+          make native
+          go test ./...
+          go vet ./...
